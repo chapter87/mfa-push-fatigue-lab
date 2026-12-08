@@ -1,0 +1,12 @@
+# Secrets and runtime state: never commit these
+.env
+.env.*
+!.env.example
+.forwarder.env
+*.pem
+state/
+phones/
+aliases.json
+__pycache__/
+*.pyc
+*.log

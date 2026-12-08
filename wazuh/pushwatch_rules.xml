@@ -1,0 +1,168 @@
+<!--
+  MFA push fatigue (MITRE T1621) detection rules for Wazuh.
+
+  Deploy on the Wazuh manager as etc/rules/zz_pushwatch_rules.xml. The "zz" prefix is
+  load-bearing: etc/rules/*.xml load alphabetically and the base rule referenced by if_sid
+  (this lab's key=value decoder base, level 0) must already be loaded when these parse.
+
+  Events arrive as syslog/UDP in a key=value format
+      src=pushwatch event=<event> path=<person> remote=<address> from=<detail>
+  shipped by pushwatch.py, which keeps a short history per person across two identity
+  providers (privacyIDEA and Okta). The counting is done there, not here: a rate rule in
+  the SIEM cannot tell a declined push from an approved one, cannot follow one person
+  across two providers, and resets when the sender changes address.
+
+  Chain: 100650 (decoder base) -> 100760 (any pushwatch event) -> 100761..100775.
+
+  Routine events (sent / approved / declined / cancelled) stay on 100760 for the timeline.
+  `path` is the person; `remote` is the address that asked for the push (or "multiple").
+-->
+<group name="pushwatch,mfa,iam_lab,">
+
+  <rule id="100760" level="3">
+    <if_sid>100650</if_sid>
+    <field name="nhi_src">^pushwatch$</field>
+    <description>MFA push: $(nhi_event) $(nhi_path)</description>
+  </rule>
+
+  <!-- The user answered "this was not me". The answer is signed by the phone, so whoever
+       triggered the push cannot forge or suppress it. A push only goes out after the first
+       factor was accepted: somebody else is holding this person's password or PIN. -->
+  <rule id="100761" level="10">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^push-reported$</field>
+    <description>MFA push REPORTED by $(nhi_path): "this was not me" - a push requested from $(srcip) means their first factor is known to someone else</description>
+    <mitre><id>T1621</id><id>T1078</id></mitre>
+    <group>push_pressure,credential_access,</group>
+  </rule>
+
+  <!-- An answer on the phone channel that the server refused. In privacyIDEA's log a wrong
+       number-matching tap, a bad signature and an unsigned request from anybody who knows
+       the token's serial all look the same, and the serial is in the reply to every login
+       attempt. So this is a hint: several on one challenge is somebody tapping until it
+       goes away, or somebody who is not the phone talking to the phone's endpoint.
+       `srcip` is where the answer came from. -->
+  <rule id="100762" level="5">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^push-answer-failed$</field>
+    <description>MFA push: refused answer on the phone channel for $(nhi_path), sent from $(srcip) ($(nhi_from)) - wrong number, bad signature or not the phone at all</description>
+    <mitre><id>T1621</id></mitre>
+    <group>push_pressure,</group>
+  </rule>
+
+  <rule id="100763" level="10">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^push-burst$</field>
+    <description>MFA push fatigue: burst of unanswered pushes to $(nhi_path) from $(srcip) ($(nhi_from))</description>
+    <mitre><id>T1621</id></mitre>
+    <group>push_pressure,credential_access,</group>
+  </rule>
+
+  <!-- Paced to stay under a rate rule. No two-minute window ever holds enough pushes to
+       trip 100763 (or a SIEM frequency rule), but nobody approved any of them. -->
+  <rule id="100764" level="10">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^push-drip$</field>
+    <description>MFA push fatigue, low and slow: unanswered pushes to $(nhi_path) paced under the rate threshold ($(nhi_from))</description>
+    <mitre><id>T1621</id></mitre>
+    <group>push_pressure,credential_access,</group>
+  </rule>
+
+  <!-- One address, several people, a push or two each: no single account looks busy.
+       Every one of those pushes needed a correct first factor. -->
+  <rule id="100765" level="10">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^push-spray$</field>
+    <description>MFA push spray: $(srcip) triggered unanswered pushes for several people ($(nhi_from))</description>
+    <mitre><id>T1621</id><id>T1110.003</id></mitre>
+    <group>push_pressure,credential_access,</group>
+  </rule>
+
+  <rule id="100766" level="12">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^cross-idp-pressure$</field>
+    <description>MFA push pressure on $(nhi_path) across identity providers ($(nhi_from)) - the target is the person, not one system</description>
+    <mitre><id>T1621</id></mitre>
+    <group>push_pressure,credential_access,</group>
+  </rule>
+
+  <!-- The one that matters: somebody tapped approve after pressure. `remote` is the
+       address that asked for the approved push, which is where the session now lives.
+       The reason is the first word of `from`: pressure (three or more pushes nobody
+       approved in the day before), after-report, or after-failed-answers. A trailing
+       ";late" means the pressure was only learned after the approval was first seen. -->
+  <rule id="100767" level="12">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^approved-under-pressure$</field>
+    <description>MFA push APPROVED UNDER PRESSURE by $(nhi_path): the approved push was requested from $(srcip) ($(nhi_from))</description>
+    <mitre><id>T1621</id><id>T1078</id></mitre>
+    <group>push_pressure,account_compromise,</group>
+  </rule>
+
+  <rule id="100768" level="13">
+    <if_sid>100767</if_sid>
+    <field name="nhi_from">^after-report</field>
+    <description>MFA push APPROVED after $(nhi_path) had reported a push as "not me" - approved push requested from $(srcip) ($(nhi_from))</description>
+    <mitre><id>T1621</id><id>T1078</id></mitre>
+    <group>push_pressure,account_compromise,</group>
+  </rule>
+
+  <rule id="100769" level="13">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^login-after-pressure$</field>
+    <description>LOGIN COMPLETED for $(nhi_path) from $(srcip) on a push that was approved under pressure ($(nhi_from)) - treat the session as hostile</description>
+    <mitre><id>T1621</id><id>T1078</id></mitre>
+    <group>push_pressure,account_compromise,</group>
+  </rule>
+
+  <rule id="100770" level="8">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^feed-down$</field>
+    <description>MFA push detection is BLIND on feed "$(nhi_path)": the forwarder cannot read it ($(nhi_from))</description>
+    <group>push_feed,</group>
+  </rule>
+
+  <!-- A row the forwarder had already read is no longer in the authentication log.
+       Retention clean-up removes old rows; this watches the last hour only. -->
+  <rule id="100771" level="12">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^authlog-row-deleted$</field>
+    <description>privacyIDEA authentication log TAMPERED: a row about $(nhi_path) was deleted after it was read ($(nhi_from))</description>
+    <mitre><id>T1070</id></mitre>
+    <group>push_feed,defense_evasion,</group>
+  </rule>
+
+  <rule id="100772" level="3">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^feed-restored$</field>
+    <description>MFA push detection can read feed "$(nhi_path)" again</description>
+    <group>push_feed,</group>
+  </rule>
+
+  <!-- Once a minute, numbered. The feed is UDP: the forwarder cannot know whether anything
+       arrived. Whatever watches this SIEM should notice when the numbers stop or skip. -->
+  <rule id="100773" level="3">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^heartbeat$</field>
+    <description>MFA push detection heartbeat ($(nhi_from))</description>
+    <group>push_feed,push_heartbeat,</group>
+  </rule>
+
+  <!-- Row ids only ever grow. If the highest one went down, the log was emptied, restored
+       from a backup, or had its newest rows removed. -->
+  <rule id="100774" level="12">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^feed-reset$</field>
+    <description>privacyIDEA authentication log went BACKWARDS ($(nhi_from)): emptied, restored, or its newest rows removed</description>
+    <mitre><id>T1070</id></mitre>
+    <group>push_feed,defense_evasion,</group>
+  </rule>
+
+  <rule id="100775" level="8">
+    <if_sid>100760</if_sid>
+    <field name="nhi_event">^feed-gap$</field>
+    <description>MFA push detection has a GAP on feed "$(nhi_path)": $(nhi_from) - written while the forwarder was away, never judged</description>
+    <group>push_feed,</group>
+  </rule>
+
+</group>
